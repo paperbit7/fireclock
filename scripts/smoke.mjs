@@ -6,7 +6,8 @@ import { setTimeout as wait } from 'node:timers/promises';
 
 const [bin, shot, ...flags] = process.argv.slice(2);
 const port = 9377;
-const app = spawn(bin, [`--remote-debugging-port=${port}`, ...flags], { stdio: 'inherit' });
+// 다른 창에 가려지면 화면이 숨김이 되어 시험용 키 입력이 페이지로 가지 않는다
+const app = spawn(bin, [`--remote-debugging-port=${port}`, '--disable-backgrounding-occluded-windows', ...flags], { stdio: 'inherit' });
 app.on('error', (e) => { console.error(e); process.exit(1); });
 
 async function connect(prefix) {
