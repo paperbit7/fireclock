@@ -66,6 +66,9 @@ jobs:
           path: files
           pattern: '{mac,win}'
           merge-multiple: true
-      - run: gh release create "$GITHUB_REF_NAME" files/* --repo "$GITHUB_REPOSITORY" --title "불시계 $GITHUB_REF_NAME" --generate-notes
+      - name: 릴리스 만들기 (직접 올린 것이 있으면 그대로 둔다)
+        run: |
+          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
+            gh release create "$GITHUB_REF_NAME" files/* --repo "$GITHUB_REPOSITORY" --title "불시계 $GITHUB_REF_NAME" --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}
