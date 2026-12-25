@@ -1,0 +1,99 @@
+{
+  "name": "fireclock",
+  "productName": "Fireclock",
+  "version": "1.0.0",
+  "description": "불시계 - 림버스 컴퍼니 팬메이드 검색 브라우저 (비공식)",
+  "type": "module",
+  "main": "src/main.js",
+  "private": true,
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test",
+    "fonts": "node scripts/fonts.mjs",
+    "icons": "electron scripts/icons.mjs",
+    "dist": "electron-builder --publish never",
+    "dist:mac": "electron-builder --mac --publish never",
+    "dist:win": "electron-builder --win --publish never"
+  },
+  "build": {
+    "appId": "io.github.paperbit7.fireclock",
+    "productName": "Fireclock",
+    "artifactName": "Fireclock-${version}-${os}.${ext}",
+    "files": [
+      "src/**/*",
+      "package.json"
+    ],
+    "directories": {
+      "buildResources": "build",
+      "output": "dist"
+    },
+    "electronLanguages": [
+      "ko",
+      "en",
+      "en-US"
+    ],
+    "electronFuses": {
+      "runAsNode": false,
+      "enableNodeOptionsEnvironmentVariable": false,
+      "enableNodeCliInspectArguments": false,
+      "enableEmbeddedAsarIntegrityValidation": true,
+      "onlyLoadAppFromAsar": true,
+      "grantFileProtocolExtraPrivileges": false
+    },
+    "mac": {
+      "category": "public.app-category.utilities",
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "universal"
+          ]
+        }
+      ],
+      "identity": "-",
+      "hardenedRuntime": false,
+      "extendInfo": {
+        "CFBundleDisplayName": "불시계",
+        "NSCameraUsageDescription": "웹사이트가 요청하고 허용했을 때만 카메라를 사용합니다.",
+        "NSMicrophoneUsageDescription": "웹사이트가 요청하고 허용했을 때만 마이크를 사용합니다."
+      },
+      "icon": "build/icon-mac.png"
+    },
+    "dmg": {
+      "title": "불시계 ${version}"
+    },
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "build/icon-win.png"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "shortcutName": "불시계",
+      "installerLanguages": [
+        "ko_KR",
+        "en_US"
+      ],
+      "language": "1042"
+    }
+  },
+  "devDependencies": {
+    "@fontsource/black-han-sans": "^5.3.1",
+    "@fontsource/ibm-plex-sans-kr": "^5.3.1",
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/paperbit7/fireclock.git"
+  },
+  "author": "paperbit7"
+}

@@ -1,0 +1,30 @@
+<!doctype html><meta charset="utf-8"><canvas id="c" width="1024" height="1024"></canvas>
+<script type="module">
+import { paintBody, paintFire } from '../src/ui/clock.js';
+const ctx = document.getElementById('c').getContext('2d');
+const GOLD = '#f0cb34';
+const poly = (list, deg, color) => {
+  ctx.save(); ctx.rotate(deg * Math.PI / 180); ctx.fillStyle = color; ctx.beginPath();
+  list.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y))); ctx.closePath(); ctx.fill(); ctx.restore();
+};
+const disc = (r, color) => { ctx.fillStyle = color; ctx.beginPath(); ctx.arc(0, 0, r, 0, Math.PI * 2); ctx.fill(); };
+// 작은 크기에서도 읽히도록 바늘과 고리를 앱 안보다 굵게 그린다
+function clock(k, cx, cy) {
+  ctx.save(); ctx.translate(cx, cy); ctx.scale(k, k);
+  paintFire(ctx, 7.3, 1.12); paintBody(ctx);
+  poly([[-10, 0], [-8, -88], [-28, -78], [0, -142], [28, -78], [8, -88], [10, 0]], 236, GOLD);
+  poly([[-8, 0], [-6, -136], [-19, -126], [0, -182], [19, -126], [6, -136], [8, 0]], 352, GOLD);
+  disc(44, GOLD); disc(31, '#10141d'); disc(17, GOLD);
+  ctx.restore();
+}
+window.render = (kind) => {
+  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, 1024, 1024);
+  if (kind === 'mac') {
+    ctx.save(); ctx.beginPath(); ctx.roundRect(100, 100, 824, 824, 185); ctx.clip();
+    ctx.fillStyle = '#14100f'; ctx.fillRect(100, 100, 824, 824);
+    clock(0.94, 512, 580); ctx.restore();
+  } else clock(1.26, 512, 612);
+  return document.getElementById('c').toDataURL('image/png');
+};
+window.ready = true;
+</script>
