@@ -2,3 +2,6 @@ node_modules/
 dist/
 .DS_Store
 .taste-skill/
+
+# 공식 로고와 그림이 든 개인용 시작 영상. 팬 창작 지침에 따라 공개 저장소에는 올리지 않는다
+src/ui/intro.mp4

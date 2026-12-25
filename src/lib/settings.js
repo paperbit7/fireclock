@@ -27,6 +27,9 @@ export function defaults() {
     recent: [],
     saveRecent: true,
     reduceMotion: false,
+    updateCheck: true,
+    askLogin: true,
+    introSeen: false,
     bounds: null,
   };
 }
@@ -56,6 +59,9 @@ export function sanitize(input) {
       : d.recent,
     saveRecent: typeof s.saveRecent === 'boolean' ? s.saveRecent : d.saveRecent,
     reduceMotion: typeof s.reduceMotion === 'boolean' ? s.reduceMotion : d.reduceMotion,
+    updateCheck: typeof s.updateCheck === 'boolean' ? s.updateCheck : d.updateCheck,
+    askLogin: typeof s.askLogin === 'boolean' ? s.askLogin : d.askLogin,
+    introSeen: s.introSeen === true,
     bounds: b && [b.x, b.y, b.width, b.height].every(Number.isFinite) ? { x: b.x, y: b.y, width: b.width, height: b.height } : null,
   };
 }

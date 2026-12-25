@@ -1,7 +1,7 @@
 {
   "name": "fireclock",
   "productName": "Fireclock",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "불시계 - 림버스 컴퍼니 팬메이드 검색 브라우저 (비공식)",
   "type": "module",
   "main": "src/main.js",
@@ -54,6 +54,7 @@
       "hardenedRuntime": false,
       "extendInfo": {
         "CFBundleDisplayName": "불시계",
+        "LSFileQuarantineEnabled": true,
         "NSCameraUsageDescription": "웹사이트가 요청하고 허용했을 때만 카메라를 사용합니다.",
         "NSMicrophoneUsageDescription": "웹사이트가 요청하고 허용했을 때만 마이크를 사용합니다."
       },

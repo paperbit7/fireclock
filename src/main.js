@@ -1,41 +1,49 @@
 import { app, BrowserWindow, WebContentsView, Menu, clipboard, dialog, ipcMain, protocol, session, shell, screen } from 'electron';
 import fs from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ENGINES, engineById } from './lib/engines.js';
 import { resolveInput, normalizeShortcutUrl } from './lib/omnibox.js';
 import { SettingsFile, addRecent, DEFAULT_SHORTCUTS } from './lib/settings.js';
+import { RELEASE_PAGE, latestTag, newerVersion } from './lib/update.js';
+import { setupLogins } from './logins.js';
 
 const DIR = path.dirname(fileURLToPath(import.meta.url));
 const UI_DIR = path.join(DIR, 'ui');
 const UI_URL = 'fireclock://ui/index.html';
 const PARTITION = 'persist:web';
-const CHROME_H = 88; // 탭 줄 40 + 주소 줄 48. style.css의 --chrome과 같은 값
+const CHROME_H = 98; // 탭 줄 44 + 주소 줄 54. style.css의 --chrome과 같은 값
+const OFFER_H = 60; // 로그인 저장을 묻는 줄. style.css의 .offer 높이와 같은 값
 const GESTURE_MS = 5000;
 const isMac = process.platform === 'darwin';
 
 const TAB_PREFS = {
   partition: PARTITION,
+  preload: path.join(DIR, 'web-preload.cjs'),
   sandbox: true,
   contextIsolation: true,
   nodeIntegration: false,
   spellcheck: false,
   plugins: true, // 내장 PDF 보기
+  safeDialogs: true, // 알림창을 끝없이 띄우는 페이지를 멈출 수 있게
+  safeDialogsMessage: '이 페이지의 알림 그만 보기',
 };
 
-protocol.registerSchemesAsPrivileged([{ scheme: 'fireclock', privileges: { standard: true, secure: true, supportFetchAPI: true } }]);
+protocol.registerSchemesAsPrivileged([{ scheme: 'fireclock', privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true } }]);
 if (process.env.FIRECLOCK_USER_DATA && !app.isPackaged) app.setPath('userData', process.env.FIRECLOCK_USER_DATA);
 
 let win = null;
 let settings = null;
+let logins = null;
 let tabs = [];
 let activeId = null;
 let nextId = 1;
 let overlayOpen = false;
-let htmlFullscreen = false;
 let downloads = 0;
-const lastGesture = new WeakMap();
 const downloadPaths = new Map();
+const favicons = new Map(); // 번호 → { type, body }
+let nextIcon = 1;
 
 /* ---------- 탭 ---------- */
 
@@ -52,6 +60,7 @@ function publicState() {
     active: activeId,
     canBack: Boolean(wc),
     canForward: Boolean(wc?.navigationHistory.canGoForward()),
+    canFill: Boolean(logins?.ready(wc)),
     zoom: wc ? Math.round(wc.getZoomFactor() * 100) : 100,
   };
 }
@@ -79,14 +88,15 @@ function layout() {
   }
   if (!show) return;
   const { width, height } = win.getContentBounds();
-  show.setBounds(htmlFullscreen
+  const top = CHROME_H + (logins?.offering() ? OFFER_H : 0);
+  show.setBounds(tab.fullscreen
     ? { x: 0, y: 0, width, height }
-    : { x: 0, y: CHROME_H, width, height: Math.max(0, height - CHROME_H) });
+    : { x: 0, y: top, width, height: Math.max(0, height - top) });
   if (!win.contentView.children.includes(show)) win.contentView.addChildView(show);
 }
 
 function newTab({ url = null, activate = true, after = null } = {}) {
-  const tab = { id: nextId++, title: '새 탭', url: '', favicon: null, loading: false, view: null, error: null };
+  const tab = { id: nextId++, title: '새 탭', url: '', favicon: null, loading: false, view: null, error: null, fullscreen: false, page: 0 };
   const at = after ? tabs.findIndex((t) => t.id === after) + 1 : 0;
   if (at > 0) tabs.splice(at, 0, tab);
   else tabs.push(tab);
@@ -100,6 +110,7 @@ function activateTab(id) {
   const tab = tabs.find((t) => t.id === id);
   if (!tab) return;
   if (activeId !== id) {
+    leaveFullscreen(activeTab());
     activeTab()?.view?.webContents.stopFindInPage('clearSelection');
     toUi('command', 'find-close');
   }
@@ -117,6 +128,8 @@ function dropView(tab) {
   const { view } = tab;
   if (!view) return;
   tab.view = null;
+  tab.fullscreen = false;
+  setFavicon(tab, null);
   if (win && !win.isDestroyed()) win.contentView.removeChildView(view);
   if (!view.webContents.isDestroyed()) view.webContents.close();
 }
@@ -137,7 +150,7 @@ function closeTab(id) {
 
 function goHome(tab) {
   dropView(tab);
-  Object.assign(tab, { title: '새 탭', url: '', favicon: null, loading: false, error: null });
+  Object.assign(tab, { title: '새 탭', url: '', loading: false, error: null });
   if (tab.id === activeId) activateTab(tab.id);
   pushState();
 }
@@ -148,9 +161,98 @@ function loadInTab(tab, url) {
   tab.error = null;
   tab.url = url;
   tab.loading = true;
-  tab.view.webContents.loadURL(url).catch(() => { /* did-fail-load에서 처리 */ });
+  const { view } = tab;
+  view.webContents.loadURL(url).catch(() => settle(tab, view)); // 오류 화면은 did-fail-load에서 처리
   layout();
   pushState();
+}
+
+/* 이동이 끝까지 가지 않았으면 주소를 실제로 떠 있는 페이지의 것으로 되돌린다.
+   그러지 않으면 남의 주소가 적힌 채 원래 페이지가 보인다. */
+function settle(tab, view) {
+  if (tab.view !== view || tab.error || view.webContents.isDestroyed() || view.webContents.isLoadingMainFrame()) return;
+  const url = view.webContents.getURL();
+  if (!url) return goHome(tab); // 열린 적이 없는 탭 (내려받기 링크 등)
+  tab.url = url;
+  tab.loading = false;
+  pushState();
+}
+
+/* 탭 그림은 웹 세션으로 받아 와서 UI에는 우리 주소로만 보여 준다. UI 화면은 인터넷에 직접 닿지 않는다. */
+const ICON_MAX = 256 * 1024;
+async function loadFavicon(tab, view, urls) {
+  const url = urls.find((u) => /^(https:|data:image\/)/i.test(u));
+  if (!url) return;
+  const { page } = tab;
+  try {
+    const signal = AbortSignal.timeout(10_000);
+    const res = url.startsWith('https:') ? await view.webContents.session.fetch(url, { credentials: 'omit', signal }) : await fetch(url);
+    const type = res.headers.get('content-type') || 'image/x-icon';
+    if (!res.ok || !/^image\//i.test(type)) return;
+    const parts = [];
+    let size = 0;
+    for await (const part of res.body) {
+      size += part.length;
+      if (size > ICON_MAX) return;
+      parts.push(part);
+    }
+    if (tab.view !== view || tab.page !== page) return;
+    setFavicon(tab, { type, body: Buffer.concat(parts) });
+    pushState();
+  } catch { /* 그림이 없으면 제목 첫 글자를 보여 준다 */ }
+}
+
+function setFavicon(tab, icon) {
+  if (tab.favicon) favicons.delete(tab.favicon);
+  tab.favicon = icon ? `favicon/${nextIcon++}` : null;
+  if (icon) favicons.set(tab.favicon, icon);
+}
+
+/* 페이지가 화면을 다 쓸 때. 주소창이 가려지므로 어느 사이트인지와 나가는 법을 잠깐 알려 준다. */
+let notice = null;
+let noticeTimer = 0;
+function setFullscreen(tab, on) {
+  tab.fullscreen = on;
+  if (tab.id !== activeId) return;
+  layout();
+  if (!on) hideNotice();
+  else if (win.isFullScreen()) showNotice(); // 아니면 창이 다 커진 뒤에. 커지는 도중에 얹으면 맥이 전체 화면을 취소한다
+}
+
+function hideNotice() {
+  clearTimeout(noticeTimer);
+  if (notice && win) win.contentView.removeChildView(notice);
+}
+
+function showNotice() {
+  const tab = activeTab();
+  if (!tab?.fullscreen) return;
+  hideNotice();
+  notice ??= new WebContentsView({ webPreferences: { sandbox: true, javascript: false } });
+  const { host } = new URL(tab.url);
+  const html = `<!doctype html><title>.</title><body style="margin:0;height:100vh;display:grid;place-items:center;background:#150a11;color:#f4e6cf;font:600 15px system-ui"><span>${host} 전체 화면. 끝내려면 Esc</span>`;
+  notice.webContents.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
+  notice.setBounds({ x: Math.round((win.getContentBounds().width - 460) / 2), y: 0, width: 460, height: 48 });
+  win.contentView.addChildView(notice);
+  noticeTimer = setTimeout(hideNotice, 4000);
+}
+
+function leaveFullscreen(tab) {
+  if (!tab?.fullscreen) return;
+  setFullscreen(tab, false);
+  tab.view.webContents.executeJavaScript('document.exitFullscreen()').catch(() => { /* 이미 나간 뒤 */ });
+}
+
+/* 웹페이지에도 돈키호테 포인터를 쓴다. 사이트가 정한 포인터(글자 입력, 끌기 등)는 그대로 둔다. */
+let pointerCss = '';
+async function loadPointerCss() {
+  const set = async (name) => {
+    const urls = await Promise.all([1, 2, 3].map(async (k) => `url(data:image/png;base64,${await fs.readFile(path.join(UI_DIR, `pointer/${name}-${k}.png`), 'base64')}) ${k}x`));
+    return `image-set(${urls.join(', ')}) 1 1`;
+  };
+  pointerCss = `html { cursor: ${await set('don')}, auto; }
+    :is(:is(a:any-link, button, [role=button]) :not(input, textarea, select), a:any-link, button, select, summary, label, [onclick], [aria-haspopup], [role=button], [role=link], [role=tab], [role=menuitem], input:is([type=button], [type=submit], [type=reset], [type=checkbox], [type=radio])):not(:disabled) { cursor: ${await set('go')}, pointer !important; }
+    [contenteditable]:not([contenteditable=false]) { cursor: text; }`;
 }
 
 function attachView(tab) {
@@ -161,9 +263,9 @@ function attachView(tab) {
   const live = (fn) => (...args) => { if (tab.view === view) { fn(...args); pushState(); } };
 
   wc.on('did-start-loading', live(() => { tab.loading = true; }));
-  wc.on('did-stop-loading', live(() => { tab.loading = false; }));
+  wc.on('did-stop-loading', live(() => { tab.loading = false; settle(tab, view); }));
   wc.on('page-title-updated', live((_e, title) => { tab.title = title; }));
-  wc.on('page-favicon-updated', live((_e, icons) => { tab.favicon = icons.find((u) => /^(https:|data:image\/)/i.test(u)) ?? null; }));
+  wc.on('page-favicon-updated', (_e, icons) => loadFavicon(tab, view, icons));
   wc.on('did-start-navigation', live((d) => {
     if (!d.isMainFrame || d.isSameDocument) return;
     tab.error = null;
@@ -172,7 +274,9 @@ function attachView(tab) {
   wc.on('did-navigate', live((_e, url) => {
     tab.url = url;
     tab.title = wc.getTitle() || url;
-    tab.favicon = null;
+    tab.page++; // 늦게 도착한 앞 페이지의 그림을 걸러낸다
+    setFavicon(tab, null);
+    wc.insertCSS(pointerCss, { cssOrigin: 'user' }).catch(() => { /* 넘어가는 중인 페이지 */ });
   }));
   wc.on('did-navigate-in-page', live((_e, url, isMain) => { if (isMain) tab.url = url; }));
   wc.on('did-fail-load', live((_e, code, desc, url, isMain) => {
@@ -190,28 +294,77 @@ function attachView(tab) {
     if (tab.id === activeId) layout();
   }));
   wc.on('found-in-page', (_e, r) => { if (tab.id === activeId) toUi('find-result', { active: r.activeMatchOrdinal, total: r.matches }); });
-  wc.on('enter-html-full-screen', () => { htmlFullscreen = true; layout(); });
-  wc.on('leave-html-full-screen', () => { htmlFullscreen = false; layout(); });
+  wc.on('enter-html-full-screen', live(() => (tab.id === activeId ? setFullscreen(tab, true) : wc.executeJavaScript('document.exitFullscreen()').catch(() => {}))));
+  wc.on('leave-html-full-screen', live(() => setFullscreen(tab, false)));
 }
 
 /* ---------- 모든 웹 화면에 거는 안전장치 ---------- */
 
+/* 클릭이나 키 한 번으로 페이지가 할 수 있는 일은 종류마다 하나씩이다 */
+const gestures = new WeakMap();
+function useGesture(wc, kind) {
+  const g = gestures.get(wc);
+  if (!g || Date.now() - g.at > GESTURE_MS || g[kind]) return false;
+  g[kind] = true;
+  return true;
+}
+
+const originOf = (url) => { try { return new URL(url).origin; } catch { return ''; } };
+
+/* 팝업은 주소창이 없으니 제목에 진짜 주소만 적고, 크기 말고는 페이지가 정하지 못하게 한다 */
+function createPopup({ width, height, webContents, webPreferences }) {
+  const clamp = (n, min, max, fallback) => (Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback);
+  const popup = new BrowserWindow({
+    width: clamp(width, 380, 1200, 800),
+    height: clamp(height, 320, 900, 640),
+    minWidth: 380,
+    minHeight: 320,
+    backgroundColor: '#ffffff',
+    autoHideMenuBar: true,
+    webContents,
+    webPreferences,
+  });
+  const wc = popup.webContents;
+  const name = () => { if (!popup.isDestroyed()) popup.setTitle(wc.mainFrame.origin === 'null' ? '주소를 알 수 없는 페이지' : wc.mainFrame.origin); };
+  popup.on('page-title-updated', (e) => { e.preventDefault(); name(); });
+  wc.on('did-navigate', name);
+  wc.on('did-finish-load', name);
+  name();
+  return wc;
+}
+
 app.on('web-contents-created', (_e, wc) => {
   wc.on('will-attach-webview', (e) => e.preventDefault());
+  if (wc.session === session.fromPartition(PARTITION)) logins?.watch(wc);
 
   wc.on('input-event', (_ev, input) => {
-    if (['mouseDown', 'rawKeyDown', 'keyDown', 'touchStart', 'gestureTap'].includes(input.type)) lastGesture.set(wc, Date.now());
+    if (['mouseDown', 'rawKeyDown', 'keyDown', 'touchStart', 'gestureTap'].includes(input.type)) gestures.set(wc, { at: Date.now() });
+  });
+
+  // 나가지 못하게 붙잡는 페이지. 한 번은 물어보고, 바로 또 붙잡으면 묻지 않고 나간다.
+  let askedToStay = 0;
+  wc.on('will-prevent-unload', (e) => {
+    const again = Date.now() - askedToStay < 10_000;
+    const owner = BrowserWindow.fromWebContents(wc) ?? win;
+    const leave = again || !owner || dialog.showMessageBoxSync(owner, {
+      type: 'question', message: '이 페이지에서 나갈까요?', detail: '입력하던 내용이 저장되지 않을 수 있습니다.', buttons: ['나가기', '머무르기'], defaultId: 0, cancelId: 1,
+    }) === 0;
+    askedToStay = Date.now();
+    if (leave) return e.preventDefault();
+    const tab = tabs.find((t) => t.view?.webContents === wc);
+    if (tab) setImmediate(() => settle(tab, tab.view));
   });
 
   wc.setWindowOpenHandler(({ url, disposition }) => {
     if (win && wc === win.webContents) return { action: 'deny' };
     // 사용자가 누르지 않았는데 뜨는 창은 막는다
-    if (Date.now() - (lastGesture.get(wc) ?? 0) > GESTURE_MS) return { action: 'deny' };
+    if (!useGesture(wc, 'popup')) return { action: 'deny' };
     if (disposition === 'new-window' && (isWeb(url) || url === 'about:blank' || url === '')) {
       // 로그인 창처럼 원래 페이지와 이어져야 하는 팝업
       return {
         action: 'allow',
-        overrideBrowserWindowOptions: { autoHideMenuBar: true, webPreferences: TAB_PREFS },
+        createWindow: createPopup,
+        overrideBrowserWindowOptions: { webPreferences: TAB_PREFS },
       };
     }
     if (isWeb(url)) {
@@ -241,30 +394,38 @@ function setupWebSession() {
 
   const quiet = new Set(['fullscreen', 'clipboard-sanitized-write', 'pointerLock']);
   const ask = {
-    media: '카메라나 마이크를 쓰려고 합니다.',
+    video: '카메라를 쓰려고 합니다.',
+    audio: '마이크를 쓰려고 합니다.',
     notifications: '알림을 보내려고 합니다.',
     'clipboard-read': '클립보드 내용을 읽으려고 합니다.',
   };
-  const answers = new Map(); // 앱을 끌 때까지만 기억
-
-  ses.setPermissionCheckHandler((_wc, permission, origin) => quiet.has(permission) || answers.get(`${permission}|${origin.replace(/\/$/, '')}`) === true);
+  ses.setPermissionCheckHandler((_wc, permission, origin, details) => quiet.has(permission)
+    || answers.get(`${permission === 'media' ? details.mediaType : permission}|${originOf(origin)}`) === true);
   ses.setPermissionRequestHandler(async (wc, permission, done, details) => {
     if (quiet.has(permission)) return done(true);
-    let origin = '';
-    try { origin = new URL(details.requestingUrl || wc.getURL()).origin; } catch { return done(false); }
+    const origin = originOf(details.requestingUrl || wc.getURL());
+    if (!origin) return done(false);
 
     if (permission === 'openExternal') {
       const target = String(details.externalURL ?? '');
-      if (!/^(mailto|tel|steam):/i.test(target)) return done(false);
+      if (!/^(mailto|tel|steam):/i.test(target) || !useGesture(wc, 'external')) return done(false);
       return done(await confirmBox(`${origin}에서 다른 앱을 열려고 합니다.`, target.slice(0, 200), '열기'));
     }
-    if (!ask[permission]) return done(false);
-    const key = `${permission}|${origin}`;
-    if (!answers.has(key)) answers.set(key, await confirmBox(`${origin}에서 ${ask[permission]}`, '앱을 끌 때까지 이 선택을 기억합니다.', '허용'));
-    done(answers.get(key));
+    // 카메라와 마이크는 따로 묻는다. 어느 쪽도 아닌 요청(화면 녹화)은 거절한다.
+    const wants = permission === 'media' ? details.mediaTypes ?? [] : [permission];
+    for (const want of wants) {
+      const key = `${want}|${origin}`;
+      if (!ask[want]) return done(false);
+      if (!answers.has(key)) answers.set(key, confirmBox(`${origin}에서 ${ask[want]}`, '앱을 끌 때까지 이 선택을 기억합니다.', '허용'));
+      const yes = await answers.get(key);
+      if (answers.has(key)) answers.set(key, yes);
+      if (!yes) return done(false);
+    }
+    done(wants.length > 0);
   });
 
-  ses.on('will-download', (_e, item) => {
+  ses.on('will-download', (e, item, wc) => {
+    if (!mayDownload(wc)) return e.preventDefault();
     const id = ++downloads;
     const report = (state) => toUi('download', {
       id, state, name: item.getFilename(), received: item.getReceivedBytes(), total: item.getTotalBytes(),
@@ -277,6 +438,38 @@ function setupWebSession() {
   });
 }
 
+const answers = new Map(); // '권한|사이트' → 대답. 앱을 끌 때까지만 기억
+
+/* 누르지 않았는데 시작되는 내려받기는 사이트마다 하나까지 그냥 두고, 더 있으면 한 번 묻는다 */
+function mayDownload(wc) {
+  if (!wc || wc.isDestroyed() || useGesture(wc, 'download')) return true;
+  const origin = originOf(wc.getURL());
+  const key = `download|${origin}`;
+  if (!answers.has(key)) { answers.set(key, 'once'); return true; }
+  if (answers.get(key) === 'once') {
+    answers.set(key, Boolean(win) && dialog.showMessageBoxSync(win, {
+      type: 'question', message: `${origin}에서 파일을 여러 개 받으려고 합니다.`, detail: '앱을 끌 때까지 이 선택을 기억합니다.', buttons: ['허용', '거부'], defaultId: 1, cancelId: 1,
+    }) === 0);
+  }
+  return answers.get(key);
+}
+
+/* 처리하지 않으면 Electron이 저장된 첫 인증서를 묻지도 않고 보낸다. 인증서에는 이름이 들어 있다. */
+app.on('select-client-certificate', async (e, _wc, url, list, done) => {
+  e.preventDefault();
+  if (!win || win.isDestroyed()) return done();
+  const shown = list.slice(0, 5);
+  const { response } = await dialog.showMessageBox(win, {
+    type: 'question',
+    message: `${originOf(url) || url}에서 이 컴퓨터에 저장된 인증서로 본인 확인을 하려고 합니다.`,
+    detail: '인증서를 보내면 그 안의 이름 같은 정보가 사이트에 전해집니다.',
+    buttons: [...shown.map((c) => c.subjectName), '보내지 않기'],
+    defaultId: shown.length,
+    cancelId: shown.length,
+  });
+  done(shown[response]);
+});
+
 async function confirmBox(message, detail, yes) {
   if (!win || win.isDestroyed()) return false;
   const { response } = await dialog.showMessageBox(win, {
@@ -285,9 +478,33 @@ async function confirmBox(message, detail, yes) {
   return response === 0;
 }
 
+/* ---------- 새 버전 확인 ---------- */
+
+/* 알리기만 하고 내려받거나 설치하지 않는다. 쿠키가 섞이지 않게 웹 화면과 다른, 저장하지 않는 세션으로 묻는다. */
+const DAY_MS = 24 * 60 * 60 * 1000;
+let checkedAt = 0;
+let newVersion = null;
+const publicUpdate = () => (settings.data.updateCheck ? newVersion : null);
+
+async function checkUpdate() {
+  if (!settings.data.updateCheck || Date.now() - checkedAt < DAY_MS) return;
+  checkedAt = Date.now();
+  try {
+    const ses = session.fromPartition('update');
+    ses.setUserAgent('Fireclock', 'en');
+    newVersion = newerVersion(await latestTag((url, init) => ses.fetch(url, init)), app.getVersion());
+    toUi('update', publicUpdate());
+  } catch { /* 인터넷이 없거나 GitHub가 답하지 않으면 다음 날 다시 묻는다 */ }
+}
+
+function watchUpdates() {
+  setTimeout(checkUpdate, 5000);
+  setInterval(checkUpdate, 60 * 60 * 1000); // 컴퓨터가 잠든 동안 타이머가 멈춰도 하루를 넘기지 않게 자주 들여다본다
+}
+
 /* ---------- 메뉴 ---------- */
 
-function pageContextMenu(wc, p) {
+async function pageContextMenu(wc, p) {
   const nav = wc.navigationHistory;
   const items = [];
   const sep = () => { if (items.length && items.at(-1).type !== 'separator') items.push({ type: 'separator' }); };
@@ -318,6 +535,12 @@ function pageContextMenu(wc, p) {
         click: () => newTab({ url: searchUrl(picked.slice(0, 500)), after: activeId }),
       },
     );
+    sep();
+  }
+  if (p.formControlType === 'input-password') {
+    const saved = await logins.menuItems(wc);
+    if (wc.isDestroyed()) return;
+    if (saved.length) items.push({ label: '저장된 비밀번호 채우기', submenu: saved });
     sep();
   }
   if (p.isEditable) {
@@ -462,12 +685,22 @@ function handle(channel, fn) {
 
 function registerIpc() {
   handle('init', () => ({
+    intro: firstRun(),
+    hasIntro: hasIntro(),
     state: publicState(),
     settings: publicSettings(),
     engines: ENGINES.map(({ id, name, sin, color }) => ({ id, name, sin, color })),
     platform: process.platform,
     version: app.getVersion(),
+    update: publicUpdate(),
   }));
+
+  handle('window', (what) => {
+    if (what === 'close') win.close();
+    else if (what === 'minimize') win.minimize();
+    else if (what === 'fullscreen') win.setFullScreen(!win.isFullScreen());
+    else if (what === 'zoom') win.isMaximized() ? win.unmaximize() : win.maximize();
+  });
 
   handle('go', (text, opts = {}) => {
     const engine = engineById(opts.engine ?? settings.data.engine);
@@ -501,13 +734,20 @@ function registerIpc() {
     if (text) wc.findInPage(String(text), { forward: opts.forward !== false, findNext: Boolean(opts.fresh) });
     else wc.stopFindInPage('clearSelection');
   });
+  handle('open-release', () => void newTab({ url: RELEASE_PAGE, after: activeId }));
+  handle('login-menu', (x, y) => logins.openMenu(activeTab()?.view?.webContents, { x: Math.round(Number(x)) || 0, y: Math.round(Number(y)) || CHROME_H }, () => toUi('command', 'passwords')));
   handle('show-download', (id) => { const p = downloadPaths.get(id); if (p) shell.showItemInFolder(p); });
 
   handle('settings-set', (patch) => {
     const allowed = {};
-    for (const key of ['engine', 'shortcuts', 'saveRecent', 'reduceMotion']) if (patch && key in patch) allowed[key] = patch[key];
+    for (const key of ['engine', 'shortcuts', 'saveRecent', 'reduceMotion', 'updateCheck', 'askLogin']) if (patch && key in patch) allowed[key] = patch[key];
     if (allowed.saveRecent === false) allowed.recent = [];
     settings.patch(allowed);
+    if (allowed.askLogin === false) logins.closeOffer();
+    if ('updateCheck' in allowed) {
+      toUi('update', publicUpdate());
+      checkUpdate();
+    }
     return publicSettings();
   });
   handle('check-url', (url) => normalizeShortcutUrl(url));
@@ -516,8 +756,17 @@ function registerIpc() {
   handle('recent-clear', () => { settings.patch({ recent: [] }); return publicSettings(); });
   handle('clear-site-data', async () => {
     const ses = session.fromPartition(PARTITION);
-    await Promise.all([ses.clearStorageData(), ses.clearCache(), ses.clearAuthCache()]);
+    answers.clear();
+    await Promise.all([ses.clearData(), ses.clearAuthCache()]);
   });
+}
+
+/* 시작 영상은 처음 켰을 때 한 번만 튼다. 영상 파일 없이 만든 앱에서는 건너뛴다. */
+const hasIntro = () => existsSync(path.join(UI_DIR, 'intro.mp4'));
+function firstRun() {
+  if (settings.data.introSeen || !hasIntro()) return false;
+  settings.patch({ introSeen: true });
+  return true;
 }
 
 function publicSettings() {
@@ -534,11 +783,13 @@ function openTarget(url, inNewTab) {
 
 /* ---------- 창 ---------- */
 
-const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.woff2': 'font/woff2', '.txt': 'text/plain' };
+const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.woff2': 'font/woff2', '.txt': 'text/plain', '.mp4': 'video/mp4' };
 
 function serveUi() {
   protocol.handle('fireclock', async (req) => {
     const { host, pathname } = new URL(req.url);
+    const icon = host === 'ui' && favicons.get(pathname.slice(1));
+    if (icon) return new Response(icon.body, { headers: { 'content-type': icon.type, 'x-content-type-options': 'nosniff', 'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; sandbox" } });
     const file = path.normalize(path.join(UI_DIR, decodeURIComponent(pathname)));
     const type = MIME[path.extname(file)];
     if (host !== 'ui' || !file.startsWith(UI_DIR + path.sep) || !type) return new Response('없음', { status: 404 });
@@ -568,13 +819,13 @@ function createWindow() {
     title: '불시계',
     backgroundColor: '#150a11',
     titleBarStyle: isMac ? 'hiddenInset' : 'hidden',
-    trafficLightPosition: { x: 14, y: 13 },
-    titleBarOverlay: isMac ? undefined : { color: '#0f070c', symbolColor: '#f4e6cf', height: 40 },
+    titleBarOverlay: isMac ? undefined : { color: '#0f070c', symbolColor: '#f4e6cf', height: 44 },
     webPreferences: { preload: path.join(DIR, 'preload.cjs'), sandbox: true, contextIsolation: true, nodeIntegration: false, spellcheck: false },
   });
+  if (isMac) win.setWindowButtonVisibility(false); // 창 버튼은 UI가 직접 그린다
   win.on('page-title-updated', (e) => e.preventDefault());
   win.on('resize', layout);
-  win.on('enter-full-screen', () => { layout(); toUi('fullscreen', true); });
+  win.on('enter-full-screen', () => { layout(); toUi('fullscreen', true); showNotice(); });
   win.on('leave-full-screen', () => { layout(); toUi('fullscreen', false); });
   win.on('close', () => {
     if (!win.isFullScreen() && !win.isMinimized()) settings.patch({ bounds: win.getNormalBounds() });
@@ -582,9 +833,11 @@ function createWindow() {
     tabs = [];
     activeId = null;
     overlayOpen = false;
-    htmlFullscreen = false;
+    clearTimeout(noticeTimer);
+    notice?.webContents.close();
+    notice = null;
   });
-  win.on('closed', () => { win = null; });
+  win.on('closed', () => { win = null; logins.closeOffer(); });
   win.webContents.once('did-finish-load', () => newTab());
   win.loadURL(UI_URL);
 }
@@ -600,11 +853,22 @@ if (!app.requestSingleInstanceLock()) {
   app.whenReady().then(() => {
     settings = new SettingsFile(path.join(app.getPath('userData'), 'settings.json'));
     serveUi();
+    loadPointerCss();
     setupWebSession();
+    logins = setupLogins({
+      file: path.join(app.getPath('userData'), 'logins.json'),
+      ses: session.fromPartition(PARTITION),
+      handle,
+      toUi,
+      changed: () => { layout(); pushState(); },
+      getWindow: () => (win && !win.isDestroyed() ? win : null),
+      asks: () => settings.data.askLogin,
+    });
     session.defaultSession.setPermissionRequestHandler((_wc, _p, done) => done(false));
     registerIpc();
     buildMenu();
     createWindow();
+    watchUpdates();
     app.on('activate', () => { if (!win) createWindow(); });
   });
   app.on('window-all-closed', () => { if (!isMac) app.quit(); });

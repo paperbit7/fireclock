@@ -1,5 +1,6 @@
 import { createDial, createFire, drawStopped } from './clock.js';
-import { SINNERS, searchCodex, entriesOfDay } from './codex.js';
+import { SINNERS } from './sinners.js';
+import { showUrl, isPlain, plainText } from './address.js';
 
 CSS.paintWorklet.addModule('brush.js').then(() => document.documentElement.classList.add('drawn'));
 
@@ -77,8 +78,9 @@ const dial = createDial($('dial'), {
 dial.setTime(new Date());
 setInterval(() => { if (!$('home').hidden) dial.setTime(new Date()); }, 1000);
 
+let introPlaying = boot.intro; // 영상이 나오는 동안은 가려진 불꽃을 쉬게 한다
 function runFire() {
-  fire.run(!$('home').hidden && !document.hidden, settings.reduceMotion || systemStill.matches);
+  fire.run(!$('home').hidden && !document.hidden && !introPlaying, settings.reduceMotion || systemStill.matches);
 }
 document.addEventListener('visibilitychange', runFire);
 systemStill.addEventListener('change', runFire);
@@ -103,28 +105,6 @@ function setHeat(v) {
   $('search-form').style.setProperty('--b-heat', v);
 }
 
-function entryCard(entry) {
-  const card = h('article', { class: 'entry' },
-    h('div', { class: 'entry-head' }, h('span', { class: 'entry-name' }, entry.name), h('span', { class: 'entry-kind' }, entry.kind)),
-    h('p', {}, entry.text),
-    h('button', { class: 'entry-more', type: 'button', onclick: () => api.call('go', `림버스 컴퍼니 ${entry.name}`) }, '웹에서 더 찾기'));
-  if (entry.color) card.style.setProperty('--c', entry.color);
-  return card;
-}
-function lookUp(entry) {
-  search.value = entry.name;
-  search.dispatchEvent(new Event('input'));
-  search.focus();
-}
-function entryTag(entry) {
-  return h('button', { class: 'tag', type: 'button', title: entry.kind, onclick: () => lookUp(entry) }, entry.name);
-}
-function entryRow(entry) {
-  const row = h('button', { class: 'entry entry-small', type: 'button', onclick: () => lookUp(entry) },
-    h('span', { class: 'entry-name' }, entry.name), h('span', { class: 'entry-kind' }, entry.kind));
-  if (entry.color) row.style.setProperty('--c', entry.color);
-  return row;
-}
 function recentList(items) {
   return items.map((q) => h('div', { class: 'recent' },
     h('button', { type: 'button', onclick: () => api.call('go', q) }, q),
@@ -132,37 +112,16 @@ function recentList(items) {
 }
 
 function renderBelow() {
-  const q = search.value.trim();
-  const box = $('below');
-  box.scrollTop = 0;
-  if (!q) {
-    const recent = settings.recent.slice(0, 5);
-    const [today, ...others] = entriesOfDay(5);
-    box.replaceChildren(
-      h('h2', {}, '오늘의 도시 사전'),
-      entryCard(today),
-      h('div', { class: 'tags' }, ...others.map(entryTag)),
-      recent.length ? h('div', { class: 'recents' }, h('h2', {}, '최근 검색'), ...recentList(recent)) : '');
-    return;
-  }
-  const found = searchCodex(q);
-  const recent = settings.recent.filter((r) => r !== q && r.toLowerCase().includes(q.toLowerCase())).slice(0, 4);
-  const engine = engines.find((e) => e.id === settings.engine);
-  box.replaceChildren(
-    ...(found.length
-      ? [h('h2', {}, '도시 사전'), entryCard(found[0]), ...found.slice(1).map(entryRow)]
-      : [h('h2', {}, `도시 사전에는 없습니다. Enter를 누르면 ${engine.name}에서 찾습니다.`), h('div', { class: 'tags' }, ...entriesOfDay(5).map(entryTag))]),
-    recent.length ? h('div', { class: 'recents' }, h('h2', {}, '최근 검색'), ...recentList(recent)) : '');
+  const q = search.value.trim().toLowerCase();
+  const recent = settings.recent.filter((r) => r.toLowerCase() !== q && r.toLowerCase().includes(q)).slice(0, 5);
+  $('below').scrollTop = 0;
+  $('below').replaceChildren(...(recent.length ? [h('h2', {}, '최근 검색'), ...recentList(recent)] : []));
 }
 
 /* ---------- 탭과 주소 줄 ---------- */
 
 const address = $('address');
 let addressDirty = false;
-
-const showUrl = (url) => {
-  try { return decodeURI(url); } catch { return url; }
-};
 
 function renderTabs() {
   $('tabs').replaceChildren(...state.tabs.map((t) => {
@@ -228,6 +187,9 @@ function applyState(next) {
     address.value = tab?.kind === 'web' ? showUrl(tab.url) : '';
     addressDirty = false;
   }
+
+  $('fill-login').hidden = !state.canFill;
+  $('plain').hidden = !(tab?.kind === 'web' && isPlain(tab.url));
 
   const wasHome = !$('home').hidden;
   $('failure').hidden = !tab?.error;
@@ -304,6 +266,7 @@ $('find-close').addEventListener('click', () => closeFind(true));
 
 let downloadTimer = 0;
 function showDownload(d) {
+  d.name = plainText(d.name);
   const chip = $('download');
   clearTimeout(downloadTimer);
   chip.hidden = false;
@@ -322,6 +285,14 @@ function showDownload(d) {
     chip.textContent = d.total ? `${Math.floor(d.received / d.total * 100)}% ${d.name}` : `받는 중: ${d.name}`;
   }
 }
+
+/* ---------- 새 버전 ---------- */
+
+function showUpdate(version) {
+  $('update').hidden = !version;
+  $('update').textContent = version ? `새 버전 ${version}` : '';
+}
+$('update').addEventListener('click', () => api.call('open-release'));
 
 /* ---------- 설정 ---------- */
 
@@ -348,13 +319,16 @@ async function openSettings(slot = null) {
     slotRows(settings.shortcuts);
     $('save-recent').checked = settings.saveRecent;
     $('reduce-motion').checked = settings.reduceMotion;
+    $('update-check').checked = settings.updateCheck;
+    $('ask-login').checked = settings.askLogin;
+    showLogins(null);
     say('slots-status', '');
     say('data-status', '');
     dialog.showModal();
   }
   if (slot !== null) $('slots').children[slot].querySelectorAll('input')[1].focus();
 }
-dialog.addEventListener('close', () => { api.call('overlay', false); api.call('focus-page'); });
+dialog.addEventListener('close', () => { showLogins(null); api.call('overlay', false); api.call('focus-page'); });
 dialog.addEventListener('mousedown', (e) => { if (e.target === dialog) dialog.close(); });
 $('settings-close').addEventListener('click', () => dialog.close());
 $('open-settings').addEventListener('click', () => openSettings());
@@ -382,18 +356,96 @@ $('slots-reset').addEventListener('click', async () => {
 });
 $('save-recent').addEventListener('change', async (e) => { settings = await api.call('settings-set', { saveRecent: e.target.checked }); renderBelow(); });
 $('reduce-motion').addEventListener('change', async (e) => { settings = await api.call('settings-set', { reduceMotion: e.target.checked }); runFire(); });
+$('update-check').addEventListener('change', async (e) => { settings = await api.call('settings-set', { updateCheck: e.target.checked }); });
 $('clear-recent').addEventListener('click', async () => { settings = await api.call('recent-clear'); renderBelow(); say('data-status', '최근 검색어를 지웠습니다.'); });
 $('clear-data').addEventListener('click', async () => { await api.call('clear-site-data'); say('data-status', '쿠키와 캐시를 지웠습니다.'); });
 
+/* ---------- 비밀번호 ---------- */
+
+/* 저장할지 묻는 줄. 비밀번호는 본체에만 있고 여기로 오지 않는다 */
+function showOffer(offer) {
+  $('offer').hidden = !offer;
+  if (!offer) return;
+  $('offer-text').textContent = offer.kind === 'changed' ? `${offer.host}의 비밀번호를 새것으로 바꿀까요?` : `${offer.host}의 비밀번호를 저장할까요?`;
+  $('offer-name').value = offer.username;
+  $('offer-save').textContent = offer.kind === 'changed' ? '바꾸기' : '저장';
+}
+const answer = (what) => { api.call('login-answer', what, $('offer-name').value); api.call('focus-page'); };
+$('offer').addEventListener('submit', (e) => { e.preventDefault(); answer('save'); });
+$('offer').addEventListener('keydown', (e) => { if (e.key === 'Escape') answer('close'); });
+$('offer-never').addEventListener('click', () => answer('never'));
+$('offer-close').addEventListener('click', () => answer('close'));
+$('fill-login').addEventListener('click', (e) => {
+  const r = e.currentTarget.getBoundingClientRect();
+  api.call('login-menu', r.left, r.bottom);
+});
+
+function showLogins(data) {
+  const { logins, never = 0 } = data ?? {};
+  $('login-list').hidden = Boolean(logins);
+  $('login-clear').hidden = !logins?.length;
+  $('login-never').hidden = !never;
+  $('login-never').textContent = `묻지 않는 사이트 ${never}곳 되돌리기`;
+  say('login-status', logins && !logins.length ? '저장된 비밀번호가 없습니다.' : '');
+  $('logins').replaceChildren(...(logins ?? []).map(loginRow));
+}
+function loginRow({ id, host, username }) {
+  const name = username || '아이디 없음';
+  const secret = h('span', { class: 'login-secret' }, '••••••••');
+  const show = h('button', { type: 'button', 'aria-label': `${host} ${name} 비밀번호 보기` }, '보기');
+  let hideLater = 0;
+  const hide = () => { clearTimeout(hideLater); secret.textContent = '••••••••'; secret.classList.remove('is-open'); show.textContent = '보기'; };
+  show.addEventListener('click', async () => {
+    if (secret.classList.contains('is-open')) return hide();
+    const text = await api.call('login-show', id);
+    if (text === null || !dialog.open) return;
+    secret.textContent = text;
+    secret.classList.add('is-open');
+    show.textContent = '숨기기';
+    hideLater = setTimeout(hide, 30_000);
+  });
+  return h('div', { class: 'login-row' },
+    h('span', { class: 'login-host', title: host }, host),
+    h('span', { class: 'login-name', title: name }, name),
+    secret,
+    show,
+    h('button', { type: 'button', 'aria-label': `${host} ${name} 비밀번호 복사`, onclick: async () => { if (await api.call('login-copy', id)) say('login-status', '복사했습니다. 1분 뒤 클립보드에서 지웁니다.'); } }, '복사'),
+    h('button', { type: 'button', 'aria-label': `${host} ${name} 지우기`, onclick: async () => { showLogins(await api.call('login-remove', id)); say('login-status', '지웠습니다.'); } }, '지우기'));
+}
+async function openPasswords() {
+  await openSettings();
+  $('passwords').scrollIntoView();
+  showLogins(await api.call('login-list'));
+}
+$('ask-login').addEventListener('change', async (e) => { settings = await api.call('settings-set', { askLogin: e.target.checked }); });
+$('login-list').addEventListener('click', async () => showLogins(await api.call('login-list')));
+$('login-clear').addEventListener('click', async () => showLogins(await api.call('login-clear')));
+$('login-never').addEventListener('click', async () => showLogins(await api.call('login-never-clear')));
+
 /* ---------- 본체에서 오는 소식 ---------- */
+
+api.on('login-offer', showOffer);
 
 api.on('tabs', applyState);
 api.on('settings', (next) => { settings = next; });
 api.on('download', showDownload);
-api.on('fullscreen', (on) => document.documentElement.classList.toggle('fullscreen', on));
+api.on('update', showUpdate);
+/* 맥 기본 창 버튼은 창이 뒤에 있으면 어두운 탭 줄에 묻혀서 직접 그린 것을 쓴다 */
+$('lights').hidden = boot.platform !== 'darwin';
+$('lights').addEventListener('click', (e) => {
+  const button = e.target.closest('button');
+  if (button) api.call('window', button.dataset.do === 'fullscreen' && e.altKey ? 'zoom' : button.dataset.do);
+});
+api.on('fullscreen', (on) => {
+  const button = $('lights').querySelector('[data-do=fullscreen]');
+  button.title = on ? '전체 화면 끝내기' : '전체 화면';
+  button.setAttribute('aria-label', button.title);
+  button.querySelector('use').setAttribute('href', on ? '#i-unfull' : '#i-full');
+});
 api.on('find-result', ({ active, total }) => { $('find-count').textContent = total ? `${active}/${total}` : '없음'; });
 api.on('command', (name) => {
   if (name === 'settings') openSettings();
+  else if (name === 'passwords') openPasswords();
   else if (dialog.open) return;
   else if (name === 'focus-search') search.focus();
   else if (name === 'focus-address') { address.focus(); address.select(); }
@@ -401,9 +453,49 @@ api.on('command', (name) => {
   else if (name === 'find-close') closeFind(false);
 });
 
+/* ---------- 처음 켰을 때 한 번 나오는 영상 ---------- */
+
+function playIntro() {
+  const intro = $('intro');
+  const video = $('intro-video');
+  let done = false;
+  const finish = () => {
+    if (done) return;
+    done = true;
+    introPlaying = false;
+    runFire();
+    clearTimeout(stuck);
+    removeEventListener('keydown', skip, true);
+    intro.classList.add('leaving');
+    $('home').inert = false;
+    search.focus();
+    setTimeout(() => { intro.hidden = true; video.removeAttribute('src'); video.load(); }, 900);
+  };
+  const skip = (e) => {
+    if (e.metaKey || e.ctrlKey || e.altKey || ['Meta', 'Control', 'Alt', 'Shift'].includes(e.key)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    finish();
+  };
+  const stuck = setTimeout(finish, 5000); // 영상이 시작되지 않으면 기다리지 않는다
+  intro.hidden = false;
+  $('home').inert = true;
+  addEventListener('keydown', skip, true);
+  intro.addEventListener('click', finish);
+  video.addEventListener('playing', () => clearTimeout(stuck), { once: true });
+  video.addEventListener('ended', finish);
+  video.addEventListener('error', finish);
+  video.src = 'intro.mp4';
+  video.play().catch(finish);
+}
+
+if (boot.intro) playIntro();
+$('no-assets').hidden = boot.hasIntro; // 공식 영상을 넣어 만든 앱에서는 맞지 않는 말이다
+
 paintEngine();
 dial.setShortcuts(settings.shortcuts);
 renderBelow();
 applyState(boot.state);
+showUpdate(boot.update);
 runFire();
-document.fonts.ready.then(() => { dial.setShortcuts(settings.shortcuts); search.focus(); });
+document.fonts.ready.then(() => { dial.setShortcuts(settings.shortcuts); if (!$('home').inert) search.focus(); });

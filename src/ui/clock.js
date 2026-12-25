@@ -1,4 +1,4 @@
-import { SINNERS } from './codex.js';
+import { SINNERS } from './sinners.js';
 import { rng, REDS, PLUMS, GLASS } from './palette.js';
 
 const NS = 'http://www.w3.org/2000/svg';
@@ -6,7 +6,7 @@ export const BOX = { x: -350, y: -480, w: 700, h: 808 };
 const OUT = 314; // 테두리 바깥
 const IN = 202; // 테두리 안쪽이자 유리판
 const LABEL_R = 266;
-const LABEL_SIZE = 18.5;
+const LABEL_SIZE = 22;
 const LABEL_MAX = [128, 116, 100, 82, 100, 116, 128, 116, 100, 82, 100, 116]; // 시각별로 이름을 쓸 수 있는 폭
 
 const polar = (deg, r) => {
@@ -77,8 +77,8 @@ export function createDial(svg, { onOpen, onEdit }) {
     label.textContent = text;
     const width = label.getComputedTextLength();
     if (width <= max) return;
-    label.style.fontSize = `${Math.max(13, (LABEL_SIZE * max) / width)}px`;
-    for (let n = text.length - 1; n > 1 && label.getComputedTextLength() > max; n--) label.textContent = `${text.slice(0, n).trim()}…`;
+    label.style.fontSize = `${Math.max(15, (LABEL_SIZE * max * 0.98) / width)}px`;
+    for (let n = text.length - 1; n > 1 && label.getComputedTextLength() > max + 1; n--) label.textContent = `${text.slice(0, n).trim()}…`;
   }
 
   return {
